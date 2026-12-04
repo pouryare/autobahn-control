@@ -1,0 +1,16 @@
+[Unit]
+Description=autobahn — AI subscription rotator proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/autobahn serve
+Restart=on-failure
+RestartSec=3
+# Subscription API keys are referenced as ${GLM_KEY} etc. in config.yaml.
+# Put them in this file (mode 0600) if you use env-var secrets:
+EnvironmentFile=-%h/.config/autobahn/env
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=autobahn control
+Comment=Start, stop, restart and update the autobahn proxy
+Exec=/usr/bin/python3 %h/Projects/autobahn-control/autobahn_control.py
+Icon=network-server
+Terminal=false
+Categories=Utility;Network;
+Keywords=autobahn;proxy;ai;rotator;
