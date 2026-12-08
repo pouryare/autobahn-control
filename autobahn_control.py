@@ -24,6 +24,7 @@ Everything is configurable via environment variables (see install.sh).
 """
 
 import os
+import sys
 import json
 import time
 import shutil
@@ -66,6 +67,21 @@ UPDATE_BRANCH = os.environ.get("AUTOBRAHN_UPDATE_BRANCH", "master")
 CONFIG_PATH = os.environ.get(
     "AUTOBRAHN_CONFIG", os.path.expanduser("~/.config/autobahn/config.yaml")
 )
+
+
+def _load_version():
+    """Read VERSION next to this script; fall back to 'dev'."""
+    try:
+        with open(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION"),
+            encoding="utf-8",
+        ) as f:
+            return f.read().strip() or "dev"
+    except OSError:
+        return "dev"
+
+
+VERSION = _load_version()
 
 SYSTEMCTL = "/usr/bin/systemctl"
 GIT = "/usr/bin/git"
@@ -1683,7 +1699,11 @@ class ControlWindow(Gtk.Window):
 
 
 def main():
+    if "--version" in sys.argv[1:] or "-V" in sys.argv[1:]:
+        print(f"autobahn-control {VERSION}")
+        return
     win = ControlWindow()
+    win.set_title(f"autobahn-control {VERSION}")
     win.show_all()
     Gtk.main()
 
