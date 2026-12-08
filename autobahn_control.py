@@ -24,6 +24,7 @@ Everything is configurable via environment variables (see install.sh).
 """
 
 import os
+import sys
 import json
 import time
 import shutil
@@ -66,6 +67,21 @@ UPDATE_BRANCH = os.environ.get("AUTOBRAHN_UPDATE_BRANCH", "master")
 CONFIG_PATH = os.environ.get(
     "AUTOBRAHN_CONFIG", os.path.expanduser("~/.config/autobahn/config.yaml")
 )
+
+
+def _load_version():
+    """Read VERSION next to this script; fall back to 'dev'."""
+    try:
+        with open(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION"),
+            encoding="utf-8",
+        ) as f:
+            return f.read().strip() or "dev"
+    except OSError:
+        return "dev"
+
+
+VERSION = _load_version()
 
 SYSTEMCTL = "/usr/bin/systemctl"
 GIT = "/usr/bin/git"
@@ -205,6 +221,34 @@ def load_subscriptions():
     return subs, None
 
 
+# The one global model list, applied identically to every subscription.
+# Used as the panel default when no subscription declares models yet.
+DEFAULT_MODELS = [
+    {"virtual": "meta/muse-ember-1.1:free", "real": "meta/muse-ember-1.1:free"},
+    {
+        "virtual": "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "real": "nvidia/nemotron-3-ultra-550b-a55b:free",
+    },
+]
+
+
+def read_global_models():
+    """
+    Return the global model list: a copy of the first subscription's
+    `models` (extra ModelMap keys like context_length preserved), or
+    DEFAULT_MODELS when no subscription declares any.
+    """
+    subs, err = load_subscriptions()
+    if err:
+        return [dict(m) for m in DEFAULT_MODELS]
+    for s in subs:
+        models = s.get("models") or []
+        out = [dict(m) for m in models if isinstance(m, dict) and m.get("virtual")]
+        if out:
+            return out
+    return [dict(m) for m in DEFAULT_MODELS]
+
+
 # --------------------------------------------------------------------------
 # Config write (surgical top-level block replace, safe)
 # --------------------------------------------------------------------------
@@ -334,6 +378,51 @@ def remove_subscription(name):
     if err:
         raise RuntimeError(err)
     new_subs = [s for s in subs if s.get("name") != name]
+    lines = read_config_text().splitlines(keepends=True)
+    start, end = _subscriptions_span(lines)
+    if start is None:
+        raise RuntimeError("no subscriptions block")
+    block = render_subscriptions_block(new_subs)
+    new_text = "".join(lines[:start]) + block + "".join(lines[end:])
+    safe_write_config(new_text)
+
+
+def write_global_models(models):
+    """
+    Apply one model list to every subscription: set `models:` on each,
+    drop the `model:` shorthand, and rewrite the subscriptions block.
+    Raises RuntimeError on validation failure (nothing written).
+    """
+    if not models:
+        raise RuntimeError("at least one model is required")
+    seen = set()
+    clean = []
+    for m in models:
+        virt = str(m.get("virtual", "")).strip()
+        real = str(m.get("real", "")).strip()
+        if not virt or not real:
+            raise RuntimeError("every model needs both virtual and real")
+        if virt in seen:
+            raise RuntimeError(f"duplicate virtual model: {virt}")
+        seen.add(virt)
+        entry = {"virtual": virt, "real": real}
+        for k, v in m.items():
+            if k not in entry:
+                entry[k] = v
+        clean.append(entry)
+
+    subs, err = load_subscriptions()
+    if err:
+        raise RuntimeError(err)
+    if not subs:
+        raise RuntimeError("no subscriptions to apply models to")
+    new_subs = []
+    for s in subs:
+        ns = dict(s)
+        ns.pop("model", None)
+        ns["models"] = [dict(m) for m in clean]
+        new_subs.append(ns)
+
     lines = read_config_text().splitlines(keepends=True)
     start, end = _subscriptions_span(lines)
     if start is None:
@@ -544,15 +633,8 @@ class SubscriptionEditor(Gtk.Revealer):
         self.key.set_visibility(False)
         row("Key", self.key, 5)
 
-        self.models = Gtk.TextView()
-        self.models.set_monospace(True)
-        self.models.set_tooltip_text("One mapping per line: virtual=real")
-        msw = Gtk.ScrolledWindow(min_content_height=70)
-        msw.add(self.models)
-        ml = Gtk.Label(label="Models")
-        ml.set_xalign(1)
-        grid.attach(ml, 0, 6, 1, 1)
-        grid.attach(msw, 1, 6, 1, 1)
+        # Models are global now (Models tab) — _collect() stamps
+        # read_global_models() onto every subscription it saves.
 
         # ---- Advanced failover + behavior (expandable) ----
         self.adv = Gtk.Expander(label="Advanced (failover & behavior)")
@@ -644,7 +726,6 @@ class SubscriptionEditor(Gtk.Revealer):
         for w in (self.name, self.provider, self.base_url, self.key,
                   self.max_retries, self.reset_window, self.backoff, self.default_effort, self.proxy):
             w.set_text("")
-        self.models.get_buffer().set_text("")
         self.vision.set_active(False)
         for cb in self.flag_checks.values():
             cb.set_active(False)
@@ -666,11 +747,6 @@ class SubscriptionEditor(Gtk.Revealer):
         surface = sub.get("openai") or sub.get("anthropic") or {}
         self.base_url.set_text(surface.get("base_url", ""))
         self.key.set_text(surface.get("key", ""))
-        lines = []
-        for m in sub.get("models", []) or []:
-            if isinstance(m, dict) and "virtual" in m:
-                lines.append(f"{m.get('virtual','')}={m.get('real','')}")
-        self.models.get_buffer().set_text("\n".join(lines))
         # Advanced.
         self.max_retries.set_text("" if sub.get("max_retries") is None else str(sub.get("max_retries")))
         self.reset_window.set_text(str(sub.get("reset_window", "") or ""))
@@ -758,24 +834,8 @@ class SubscriptionEditor(Gtk.Revealer):
             return None, "Base URL is required."
         if not key:
             return None, "Key is required (or ${ENV_VAR})."
-        models = []
-        raw = self.models.get_buffer().get_text(
-            self.models.get_buffer().get_start_iter(),
-            self.models.get_buffer().get_end_iter(),
-            False,
-        )
-        for ln in raw.splitlines():
-            ln = ln.strip()
-            if not ln:
-                continue
-            if "=" not in ln:
-                return None, f"Model mapping must be virtual=real: {ln!r}"
-            virt, real = ln.split("=", 1)
-            if not virt.strip() or not real.strip():
-                return None, f"Model mapping is incomplete: {ln!r}"
-            models.append({"virtual": virt.strip(), "real": real.strip()})
-        if not models:
-            return None, "At least one model mapping is required."
+        # One global list for all subscriptions (Models tab).
+        models = read_global_models()
 
         sub = {
             "name": name,
@@ -921,6 +981,130 @@ class TiersPanel(Gtk.Box):
             return False
 
         GLib.idle_add(refresh)
+        return False
+
+    def _failed(self, msg):
+        self._banner(f"save failed: {msg}")
+        return False
+
+
+# --------------------------------------------------------------------------
+# Global models panel (one list for all subscriptions)
+# --------------------------------------------------------------------------
+class ModelsPanel(Gtk.Box):
+    """Edit the single virtual=real model list applied to every subscription."""
+
+    def __init__(self, on_save, log):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self._on_save = on_save
+        self._log = log
+        self.rows = []  # list of (virtual_entry, real_entry, row_box, extra_dict)
+
+        header = Gtk.Label(label="Models")
+        header.set_xalign(0)
+        header.get_style_context().add_class("heading")
+        self.pack_start(header, False, False, 0)
+        hint = Gtk.Label(
+            label="One list for all subscriptions. Saving rewrites models: on every "
+            "subscription. virtual = name your agent sends; real = name the provider expects."
+        )
+        hint.set_xalign(0)
+        hint.set_line_wrap(True)
+        self.pack_start(hint, False, False, 0)
+
+        self.list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.pack_start(self.list_box, False, False, 0)
+
+        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        add = Gtk.Button(label="Add model")
+        add.connect("clicked", lambda _b: self._add_row())
+        btns.pack_start(add, False, False, 0)
+        sp = Gtk.Label()
+        sp.set_hexpand(True)
+        btns.pack_start(sp, True, True, 0)
+        save = Gtk.Button(label="Save models")
+        save.get_style_context().add_class("suggested-action")
+        save.connect("clicked", self._save)
+        btns.pack_start(save, False, False, 0)
+        self.pack_start(btns, False, False, 0)
+
+        self.banner = Gtk.Label()
+        self.banner.set_xalign(0)
+        self.banner.set_line_wrap(True)
+        self.pack_start(self.banner, False, False, 0)
+
+    def reload(self):
+        for ch in self.list_box.get_children():
+            self.list_box.remove(ch)
+        self.rows = []
+        for m in read_global_models():
+            extra = {k: v for k, v in m.items() if k not in ("virtual", "real")}
+            self._add_row(str(m.get("virtual", "")), str(m.get("real", "")), extra)
+
+    def _add_row(self, virtual="", real="", extra=None, _btn=None):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        ve = Gtk.Entry()
+        ve.set_text(virtual)
+        ve.set_placeholder_text("virtual (agent sends)")
+        ve.set_hexpand(True)
+        eq = Gtk.Label(label="=")
+        re_ = Gtk.Entry()
+        re_.set_text(real)
+        re_.set_placeholder_text("real (provider expects)")
+        re_.set_hexpand(True)
+        rm = Gtk.Button(label="✕")
+        rm.set_relief(Gtk.ReliefStyle.NONE)
+        row.pack_start(ve, True, True, 0)
+        row.pack_start(eq, False, False, 0)
+        row.pack_start(re_, True, True, 0)
+        row.pack_start(rm, False, False, 0)
+        self.list_box.pack_start(row, False, False, 0)
+        self.rows.append((ve, re_, row, dict(extra or {})))
+        rm.connect("clicked", self._remove_row, row)
+        self.list_box.show_all()
+
+    def _remove_row(self, _btn, row):
+        self.list_box.remove(row)
+        self.rows = [r for r in self.rows if r[2] is not row]
+
+    def _banner(self, msg):
+        self.banner.set_text(msg)
+        self.banner.set_visible(bool(msg))
+
+    def _save(self, _):
+        if not self.rows:
+            self._banner("At least one model is required.")
+            return
+        models = []
+        seen = set()
+        for ve, re_, _row, extra in self.rows:
+            virt = ve.get_text().strip()
+            real = re_.get_text().strip()
+            if not virt or not real:
+                self._banner("Every model needs both virtual and real.")
+                return
+            if virt in seen:
+                self._banner(f"Duplicate virtual model: {virt}")
+                return
+            seen.add(virt)
+            entry = {"virtual": virt, "real": real}
+            entry.update(extra)
+            models.append(entry)
+        self._banner("saving …")
+
+        def worker():
+            try:
+                write_global_models(models)
+                GLib.idle_add(self._saved)
+            except Exception as e:  # noqa: BLE001
+                GLib.idle_add(self._failed, str(e))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _saved(self):
+        self._banner("saved — applied to all subscriptions")
+        self._log("global models saved")
+        self._on_save()
         return False
 
     def _failed(self, msg):
@@ -1175,7 +1359,9 @@ class ControlWindow(Gtk.Window):
         manage_box.pack_start(self.btn_reload, True, True, 0)
         health_tab.pack_start(manage_box, False, False, 0)
 
-        # Tiers / Server / Usage tabs
+        # Models / Tiers / Server / Usage tabs
+        self.models_panel = ModelsPanel(on_save=self._models_saved, log=self._log_line)
+        self.notebook.append_page(self.models_panel, Gtk.Label(label="Models"))
         self.tiers_panel = TiersPanel(on_save=self._tiers_saved, log=self._log_line)
         self.notebook.append_page(self.tiers_panel, Gtk.Label(label="Tiers"))
         self.server_panel = ServerPanel(on_saved=self._server_saved, log=self._log_line)
@@ -1215,6 +1401,7 @@ class ControlWindow(Gtk.Window):
         self._bind = read_bind()
         self._order = [s.get("name") for s in load_subscriptions()[0]]
         self.editor.set_tiers(read_tiers())
+        self.models_panel.reload()
         self.tiers_panel.reload()
         self.server_panel.reload()
         GLib.timeout_add_seconds(5, self._refresh_status)
@@ -1418,6 +1605,10 @@ class ControlWindow(Gtk.Window):
         self._log_line("edit cancelled")
 
     # ---- panel callbacks ----
+    def _models_saved(self):
+        self._refresh_health()
+        return False
+
     def _tiers_saved(self):
         self.editor.set_tiers(read_tiers())
         return False
@@ -1508,7 +1699,11 @@ class ControlWindow(Gtk.Window):
 
 
 def main():
+    if "--version" in sys.argv[1:] or "-V" in sys.argv[1:]:
+        print(f"autobahn-control {VERSION}")
+        return
     win = ControlWindow()
+    win.set_title(f"autobahn-control {VERSION}")
     win.show_all()
     Gtk.main()
 
